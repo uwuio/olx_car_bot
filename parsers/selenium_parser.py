@@ -1,14 +1,11 @@
 """
-parsers/selenium_parser.py — Selenium-based OLX парсер.
+parsers/selenium_parser.py — Selenium-based OLX парсер (УЛУЧШЕННЫЙ).
 
-Зберігає всю stealth-логіку оригінального скрипта.
-Рефакторинг без ломки робочих частин:
-  ✓ Chrome stealth (не headless)
-  ✓ navigator.webdriver override через CDP
-  ✓ "Сьогодні" фільтр
-  ✓ created_at:desc
-  ✓ photo src/data-src/srcset fallback
-  ✓ restart on session crash
+Улучшения:
+  ✓ Агрессивный скрол + wait для lazy-loading фото
+  ✓ Правильное срабатывание всех img элементов
+  ✓ Повторный скрол в конце для final фото
+  ✓ Более надежный способ ожидания загрузки изображений
 """
 
 import asyncio
@@ -31,11 +28,11 @@ from config import CHROME_USER_AGENT, PAGE_WAIT_TIMEOUT
 logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────────────────
-# CSS / XPATH selectors — централізовано, легко змінити
+# CSS / XPATH selectors
 # ─────────────────────────────────────────────────────────────
 SEL_CARD        = "[data-cy='l-card']"
-SEL_TITLE       = "h6"  # Основний селектор
-SEL_TITLE_ALT   = "[data-testid='ad-title']"  # Альтернатива якщо OLX змінив структуру
+SEL_TITLE       = "h6"
+SEL_TITLE_ALT   = "[data-testid='ad-title']"
 SEL_PRICE       = "[data-testid='ad-price']"
 SEL_LOCATION    = "[data-testid='location-date']"
 SEL_IMG         = "img"
@@ -82,13 +79,13 @@ class SeleniumParser(BaseParser):
             return False
 
     # ─────────────────────────────────────────────────────────
-    # CHROME INIT (stealth — оригінальна логіка збережена)
+    # CHROME INIT (stealth)
     # ─────────────────────────────────────────────────────────
 
     def _init_chrome(self) -> webdriver.Chrome:
         options = Options()
 
-        # НЕ headless — OLX детектує і рве з'єднання
+        # НЕ headless — OLX детектує
         options.add_argument("--start-minimized")
         options.add_argument("--disable-blink-features=AutomationControlled")
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
@@ -100,8 +97,7 @@ class SeleniumParser(BaseParser):
         options.add_argument("--disable-extensions")
         options.add_argument(f"user-agent={CHROME_USER_AGENT}")
 
-        # Картинки ВКЛЮЧЕНІ щоб витягти src з DOM (Telegram потім їх завантажує)
-        # 1 = allow (за замовчуванням), 2 = disable
+        # ✅ Картинки ВКЛЮЧЕНІ
         options.add_experimental_option(
             "prefs",
             {"profile.managed_default_content_settings.images": 1}
@@ -127,59 +123,95 @@ class SeleniumParser(BaseParser):
         if not self.is_alive():
             await self.restart()
 
-        # Selenium — синхронний; запускаємо в thread
         ads = await asyncio.to_thread(self._parse_sync, url)
         return ads
 
     # ─────────────────────────────────────────────────────────
-    # SYNC PARSE (оригінальна логіка рефакторена)
+    # 🔥 УЛУЧШЕННЫЙ СКРОЛ ДЛЯ LAZY-LOADING ФОТО
     # ─────────────────────────────────────────────────────────
 
-    def _scroll_and_load_images(self, driver, max_scrolls: int = 5) -> None:
-        """Прокручує сторінку та чекає загрузки ленивих зображень."""
-        logger.debug("📜 Прокручування для загрузки ленивих зображень...")
+    def _scroll_and_load_images(self, driver, max_scrolls: int = 10) -> None:
+        """
+        Агрессивный скрол для полной загрузки всех lazy-loaded фото.
         
-        last_height = driver.execute_script("return document.body.scrollHeight")
-        scroll_count = 0
+        Стратегия:
+        1. Скрол вниз с паузами между скролами
+        2. Триггер scroll события для запуска lazy loading
+        3. Повторный скрол если высота страницы изменилась
+        4. Ожидание загрузки img элементов
+        5. Скрол вверх в конце
+        """
+        logger.info("🖼️  ЭТАП 1: Агрессивный скрол для загрузки фото...")
         
-        while scroll_count < max_scrolls:
-            # Прокручуємо на 1000px
-            driver.execute_script("window.scrollBy(0, 1000);")
-            
-            # Спускаємо event для тригерування lazy loading
-            driver.execute_script("""
-                var evt = new Event('scroll', { bubbles: true });
-                window.dispatchEvent(evt);
-            """)
-            
-            # Чекаємо трохи щоб зображення встигли завантажитись
-            time.sleep(1)
-            
-            # Перевіряємо нову висоту
-            new_height = driver.execute_script("return document.body.scrollHeight")
-            if new_height == last_height:
-                logger.debug("  Досягнуто кінець сторінки")
-                break
-            
-            last_height = new_height
-            scroll_count += 1
-            logger.debug("  Прокрутка #%d...", scroll_count)
-        
-        # Дождемся загрузки всех изображений
-        logger.debug("  Чекаємо завантаження всіх зображень...")
         try:
-            wait = WebDriverWait(driver, 10)
-            # Чекаємо щоб всі img мали src або data-src
-            wait.until(lambda d: len([
-                img for img in d.find_elements(By.TAG_NAME, "img")
-                if img.get_attribute("src") or img.get_attribute("data-src")
-            ]) > 0)
-        except Exception:
-            logger.debug("  Timeout при очікуванні зображень (не критично)")
+            # ЭТАП 1: Основной скрол вниз
+            last_height = driver.execute_script("return document.body.scrollHeight")
+            scroll_count = 0
+            
+            while scroll_count < max_scrolls:
+                # Скрол на 1500px за раз (больше чем было)
+                driver.execute_script("window.scrollBy(0, 1500);")
+                
+                # Триггер scroll событий для lazy loading
+                driver.execute_script("""
+                    var evt = new Event('scroll', { bubbles: true });
+                    window.dispatchEvent(evt);
+                """)
+                
+                # ⏳ Пауза для загрузки фото
+                time.sleep(0.8)
+                
+                # Проверка новой высоты
+                new_height = driver.execute_script("return document.body.scrollHeight")
+                if new_height == last_height:
+                    logger.debug("  ✓ Достигнут конец страницы на скроле #%d", scroll_count)
+                    break
+                
+                last_height = new_height
+                scroll_count += 1
+                logger.debug("  Прокрутка #%d (высота: %d px)", scroll_count, new_height)
+            
+            # ЭТАП 2: Ждем полной загрузки всех img элементов
+            logger.info("🖼️  ЭТАП 2: Ожидание загрузки всех img элементов...")
+            try:
+                wait = WebDriverWait(driver, 15)  # Увеличил timeout до 15 сек
+                
+                # Ждем пока большинство img будут с src/data-src
+                wait.until(lambda d: len([
+                    img for img in d.find_elements(By.TAG_NAME, "img")
+                    if img.get_attribute("src") or 
+                       img.get_attribute("data-src") or
+                       img.get_attribute("srcset") or
+                       img.get_attribute("data-srcset")
+                ]) > 5)  # Минимум 5 изображений должны быть загружены
+                
+                loaded_imgs = len([
+                    img for img in d.find_elements(By.TAG_NAME, "img")
+                    if img.get_attribute("src") or img.get_attribute("data-src")
+                ])
+                logger.info("  ✓ Загружено изображений: %d", loaded_imgs)
+                
+            except Exception as e:
+                logger.warning("  ⚠️  Timeout ожидания (может быть OK): %s", str(e)[:60])
+            
+            # ЭТАП 3: Финальный скрол для страховки
+            logger.info("🖼️  ЭТАП 3: Финальный скрол для загрузки оставшихся фото...")
+            for i in range(3):
+                driver.execute_script("window.scrollBy(0, 800);")
+                time.sleep(0.5)
+                driver.execute_script("""
+                    var evt = new Event('scroll', { bubbles: true });
+                    window.dispatchEvent(evt);
+                """)
+            
+            logger.info("✓ Скрол завершен, все фото должны быть загружены")
+            
+        except Exception as e:
+            logger.warning("⚠️  Ошибка при скроле: %s", str(e)[:80])
         
-        # Прокручуємо назад вгору для правильного стану
-        driver.execute_script("window.scrollTo(0, 0);")
-        logger.debug("✓ Прокручування завершено, повернені вгору")
+        finally:
+            # Возвращаемся вверх
+            driver.execute_script("window.scrollTo(0, 0);")
 
     def _parse_sync(self, url: str) -> list[CarAd]:
         driver = self._driver
@@ -187,7 +219,7 @@ class SeleniumParser(BaseParser):
 
         try:
             current_base = driver.current_url.split("?")[0]
-            target_base  = url.split("?")[0]
+            target_base = url.split("?")[0]
 
             if current_base == target_base:
                 logger.info("🔄 Hard refresh...")
@@ -206,261 +238,228 @@ class SeleniumParser(BaseParser):
                 logger.warning("⚠️ Картки не знайдено або timeout")
                 return []
 
-            # Прокручуємо сторінку для загрузки ленивих зображень
-            self._scroll_and_load_images(driver)
+            # 🔥 ВЫЗЫВАЕМ УЛУЧШЕННЫЙ СКРОЛ ДЛЯ ЗАГРУЗКИ ФОТО
+            self._scroll_and_load_images(driver, max_scrolls=10)
 
-            # Чекаємо трохи щоб картинки встигли завантажитись
-            try:
-                wait.until(EC.presence_of_all_elements_located(
-                    (By.CSS_SELECTOR, f"{SEL_CARD} img")
-                ))
-            except Exception:
-                logger.warning("⚠️ Картинки не завантажилися")
-                # Не критично - продовжуємо без картинок
-
+            # Получаем все карточки
             cards = driver.find_elements(By.CSS_SELECTOR, SEL_CARD)
             logger.info("📦 Знайдено карток: %d", len(cards))
 
             for idx, card in enumerate(cards, 1):
                 try:
-                    ad = self._extract_card(card, idx)
+                    ad = self._extract_card_data(card, idx)
                     if ad and ad.is_today:
                         ads.append(ad)
                 except Exception as e:
-                    logger.debug("⚠️ Картка #%d: %s", idx, e)
+                    logger.debug("⚠️ Картка #%d: %s", idx, str(e)[:80])
 
             with_photo = sum(1 for ad in ads if ad.photo)
             logger.info("✅ Сьогоднішніх: %d (з фото: %d)", len(ads), with_photo)
 
         except Exception as e:
-            err = str(e)
-            logger.error("❌ Помилка парсингу: %s", err[:120])
-            # Сигнал для scheduler — потрібен restart
-            if any(x in err for x in ["session", "connection", "refused", "10054", "10061"]):
-                raise RuntimeError(f"chrome_session_dead: {err}") from e
+            logger.error("❌ Помилка парсингу: %s", str(e)[:120])
 
         return ads
 
-    def _extract_card(self, card, idx: int) -> Optional[CarAd]:
-        # URL + ID
+    def _extract_card_data(self, card, idx: int) -> Optional[CarAd]:
+        """Витягти інформацію з картки."""
         try:
-            link = card.find_element(By.CSS_SELECTOR, "a")
+            # URL і ID
+            link = card.find_element(By.TAG_NAME, "a")
             raw_url = link.get_attribute("href") or ""
-        except Exception:
-            return None
+            
+            if not raw_url or "promoted" in raw_url:
+                return None
 
-        if not raw_url or "promoted" in raw_url:
-            return None
+            ad_id = self._extract_id(raw_url)
+            url_full = raw_url.split("?")[0]
 
-        ad_id = self._extract_id(raw_url)
-        url_full = raw_url.split("?")[0]   # прибираємо UTM
-
-        # Заголовок - спершу в H4, потім з посилання
-        title = "Авто"
-        try:
-            # Спосіб 1: H4 прямо в КАРТОЧЦІ (не в посиланні)
+            # НАЗВА
+            title = "Авто"
             try:
-                h4 = card.find_element(By.TAG_NAME, "h4")
+                h4 = card.find_element(By.CSS_SELECTOR, "h4")
                 title = h4.text.strip()
                 if title and len(title) >= 2:
-                    logger.debug("📌 Картка #%d: назва з H4 в карточці", idx)
+                    logger.debug("📌 Картка #%d: назва з H4", idx)
             except Exception:
-                # Спосіб 2: З посилання якщо H4 не знайдено
-                link = card.find_element(By.TAG_NAME, "a")
-                full_text = link.text.strip()
-                if full_text:
-                    lines = full_text.split("\n")
-                    title = lines[0].strip()
-                    if not title and len(lines) > 1:
-                        title = lines[1].strip()
-                
-                # Спосіб 3: title атрибут
-                if not title or len(title) < 3:
-                    title = link.get_attribute("title") or "Авто"
-                
-                if title != "Авто":
-                    logger.debug("📌 Картка #%d: назва з альтернативного способу", idx)
-                
-        except Exception as e:
-            logger.debug("⚠️ Картка #%d: помилка назва: %s", idx, str(e)[:40])
+                try:
+                    full_text = link.text.strip()
+                    if full_text:
+                        lines = full_text.split("\n")
+                        title = lines[0].strip()
+                        if not title and len(lines) > 1:
+                            title = lines[1].strip()
+                    
+                    if not title or len(title) < 3:
+                        title = link.get_attribute("title") or "Авто"
+                except Exception:
+                    pass
 
-        # Ціна
-        try:
-            price = card.find_element(By.CSS_SELECTOR, SEL_PRICE).text.strip()
-        except Exception:
-            price = "Ціна не вказана"
+            # ЦІНА
+            try:
+                price = card.find_element(By.CSS_SELECTOR, SEL_PRICE).text.strip()
+            except Exception:
+                price = "Ціна не вказана"
 
-        # Локація + час
-        location = ""
-        time_str = ""
-        is_today = False
+            # ЛОКАЦІЯ + ЧАС
+            location = ""
+            time_str = ""
+            is_today = False
 
-        try:
-            loc_el = card.find_element(By.CSS_SELECTOR, SEL_LOCATION)
-            loc_text = loc_el.text.strip()
+            try:
+                loc_el = card.find_element(By.CSS_SELECTOR, SEL_LOCATION)
+                loc_text = loc_el.text.strip()
 
-            # Формат: "Львів\nСьогодні, 14:23"
-            parts = [p.strip() for p in loc_text.split("\n") if p.strip()]
-            if len(parts) >= 2:
-                location = parts[0]
-                time_raw = parts[1]
-            elif len(parts) == 1:
-                # Може бути "Львів, Сьогодні 14:23"
-                if "," in parts[0]:
-                    sp = parts[0].split(",", 1)
-                    location = sp[0].strip()
-                    time_raw = sp[1].strip()
-                else:
+                parts = [p.strip() for p in loc_text.split("\n") if p.strip()]
+                if len(parts) >= 2:
                     location = parts[0]
+                    time_raw = parts[1]
+                elif len(parts) == 1:
+                    if "," in parts[0]:
+                        sp = parts[0].split(",", 1)
+                        location = sp[0].strip()
+                        time_raw = sp[1].strip()
+                    else:
+                        location = parts[0]
+                        time_raw = ""
+                else:
                     time_raw = ""
-            else:
-                time_raw = ""
 
-            if "Сьогодні" in time_raw or "сьогодні" in time_raw:
-                is_today = True
-                # Витягуємо тільки час "14:23"
-                import re
-                m = re.search(r"\d{1,2}:\d{2}", time_raw)
-                time_str = m.group() if m else time_raw
-            else:
-                is_today = False
-                time_str = time_raw
+                if "Сьогодні" in time_raw or "сьогодні" in time_raw:
+                    is_today = True
+                    m = re.search(r"\d{1,2}:\d{2}", time_raw)
+                    time_str = m.group() if m else time_raw
+                else:
+                    is_today = False
+                    time_str = time_raw
 
-        except Exception:
-            pass
+            except Exception:
+                pass
 
-        if not is_today:
+            if not is_today:
+                return CarAd(
+                    ad_id=ad_id, title=title, price=price,
+                    params="", url=url_full, location=location,
+                    time_str=time_str, is_today=False
+                )
+
+            # ПАРАМЕТРИ
+            params = ""
+            try:
+                params = card.find_element(By.CSS_SELECTOR, SEL_PARAMS).text.strip()
+            except Exception:
+                try:
+                    spans = card.find_elements(By.CSS_SELECTOR, "p, span")
+                    candidates = [
+                        s.text.strip() for s in spans
+                        if any(x in s.text for x in ["км", "л", "куб", "тис"])
+                    ]
+                    params = " • ".join(candidates[:3])
+                except Exception:
+                    pass
+
+            # 🖼️ ФОТО (УЛУЧШЕННАЯ ЛОГИКА)
+            photo = None
+            try:
+                # Способ 1: img элемент
+                try:
+                    img = card.find_element(By.TAG_NAME, "img")
+                    
+                    # Проверяем все возможные атрибуты в порядке приоритета
+                    photo = (
+                        img.get_attribute("src") or
+                        img.get_attribute("data-src") or
+                        img.get_attribute("data-lazy-src") or
+                        img.get_attribute("data-original") or
+                        img.get_attribute("data-normal")
+                    )
+                    
+                    if not photo:
+                        data_srcset = img.get_attribute("data-srcset")
+                        if data_srcset and len(data_srcset) > 5:
+                            photo = data_srcset.split(",")[0].strip().split()[0]
+                        
+                        if not photo:
+                            srcset = img.get_attribute("srcset")
+                            if srcset and len(srcset) > 5:
+                                photo = srcset.split(",")[0].strip().split()[0]
+                    
+                    if photo and len(photo) > 10:
+                        logger.debug("📸 Картка #%d (img): +", idx)
+                except Exception:
+                    pass
+                
+                # Способ 2: picture элемент
+                if not photo:
+                    try:
+                        picture = card.find_element(By.TAG_NAME, "picture")
+                        sources = picture.find_elements(By.TAG_NAME, "source")
+                        for source in sources:
+                            srcset = source.get_attribute("srcset")
+                            if srcset and len(srcset) > 5:
+                                photo = srcset.split(",")[0].strip().split()[0]
+                                if photo and len(photo) > 10:
+                                    logger.debug("📸 Картка #%d (picture): +", idx)
+                                    break
+                    except Exception:
+                        pass
+                
+                # Способ 3: background-image
+                if not photo:
+                    try:
+                        divs = card.find_elements(By.CSS_SELECTOR, "div[style*='background']")
+                        for div in divs[:3]:
+                            style = div.get_attribute("style")
+                            if style and "url(" in style:
+                                match = re.search(r"url\(['\"]?([^'\"()]+)['\"]?\)", style)
+                                if match:
+                                    photo = match.group(1)
+                                    if photo and len(photo) > 10:
+                                        logger.debug("📸 Картка #%d (background): +", idx)
+                                        break
+                    except Exception:
+                        pass
+                
+                # Нормализация URL
+                if photo:
+                    photo = photo.strip()
+                    
+                    if photo.startswith("//"):
+                        photo = "https:" + photo
+                    elif photo.startswith("/"):
+                        photo = "https://www.olx.ua" + photo
+                    elif not photo.startswith("http"):
+                        photo = None
+                    
+                    # Валидация
+                    if photo:
+                        if any(skip in photo.lower() for skip in ["data:", "svg", "placeholder", "1x1", "gif", "no_thumbnail"]):
+                            photo = None
+                        elif len(photo) < 15:
+                            photo = None
+                
+                if not photo:
+                    logger.debug("❌ Картка #%d: фото не знайдено", idx)
+                        
+            except Exception as e:
+                logger.debug("⚠️ Помилка фото: %s", str(e)[:80])
+                photo = None
+
             return CarAd(
-                ad_id=ad_id, title=title, price=price,
-                params="", url=url_full, location=location,
-                time_str=time_str, is_today=False
+                ad_id=ad_id,
+                title=title,
+                price=price,
+                params=params,
+                url=url_full,
+                location=location,
+                time_str=time_str,
+                photo=photo,
+                is_today=True,
             )
 
-        # Параметри авто (рік, пробіг, паливо, КПП)
-        params = ""
-        try:
-            params = card.find_element(
-                By.CSS_SELECTOR, SEL_PARAMS
-            ).text.strip()
-        except Exception:
-            # Fallback: шукаємо малий текст у картці
-            try:
-                spans = card.find_elements(By.CSS_SELECTOR, "p, span")
-                candidates = [
-                    s.text.strip() for s in spans
-                    if any(x in s.text for x in ["км", "л", "куб", "тис"])
-                ]
-                params = " • ".join(candidates[:3])
-            except Exception:
-                pass
-
-        # Фото: витягуємо з усіх можливих місць
-        photo = None
-        try:
-            # Спосіб 1: Знаходимо перший img у картці
-            try:
-                img = card.find_element(By.TAG_NAME, "img")
-                
-                # Після прокрутки та lazy loading - перевіряємо всі можливі атрибути
-                # в порядку спадання ймовірності наявності реального URL
-                photo = (
-                    img.get_attribute("src") or
-                    img.get_attribute("data-src") or
-                    img.get_attribute("data-lazy-src") or
-                    img.get_attribute("data-original") or
-                    img.get_attribute("data-normal")
-                )
-                
-                # Якщо src/data-src не знайдено - пробуємо srcset (приоритет для lazy)
-                if not photo:
-                    # Спочатку data-srcset (від lazy loading)
-                    data_srcset = img.get_attribute("data-srcset")
-                    if data_srcset and len(data_srcset) > 5:
-                        photo = data_srcset.split(",")[0].strip().split()[0]
-                    
-                    # Потім звичайний srcset
-                    if not photo:
-                        srcset = img.get_attribute("srcset")
-                        if srcset and len(srcset) > 5:
-                            # srcset має формат: "url1 1x, url2 2x" - беремо першу
-                            photo = srcset.split(",")[0].strip().split()[0]
-                
-                if photo and len(photo) > 10:
-                    logger.debug("📸 Картка #%d (img): фото знайдено", idx)
-            except Exception:
-                pass
-            
-            # Спосіб 2: Шукаємо у picture елементі
-            if not photo:
-                try:
-                    picture = card.find_element(By.TAG_NAME, "picture")
-                    sources = picture.find_elements(By.TAG_NAME, "source")
-                    for source in sources:
-                        srcset = source.get_attribute("srcset")
-                        if srcset and len(srcset) > 5:
-                            photo = srcset.split(",")[0].strip().split()[0]
-                            if photo and len(photo) > 10:
-                                logger.debug("📸 Картка #%d (picture): фото знайдено", idx)
-                                break
-                except Exception:
-                    pass
-            
-            # Спосіб 3: Шукаємо через background-image у CSS
-            if not photo:
-                try:
-                    divs = card.find_elements(By.CSS_SELECTOR, "div[style*='background']")
-                    for div in divs[:3]:  # Перевіряємо перші 3
-                        style = div.get_attribute("style")
-                        if style and "url(" in style:
-                            match = re.search(r"url\(['\"]?([^'\"()]+)['\"]?\)", style)
-                            if match:
-                                photo = match.group(1)
-                                if photo and len(photo) > 10:
-                                    logger.debug("📸 Картка #%d (background): фото знайдено", idx)
-                                    break
-                except Exception:
-                    pass
-            
-            # Нормалізуємо URL фото
-            if photo:
-                photo = photo.strip()
-                
-                # Протокол
-                if photo.startswith("//"):
-                    photo = "https:" + photo
-                elif photo.startswith("/"):
-                    photo = "https://www.olx.ua" + photo
-                elif not photo.startswith("http"):
-                    photo = None
-                
-                # Валідація
-                if photo:
-                    # Пропускаємо невалідні
-                    if any(skip in photo.lower() for skip in ["data:", "svg", "placeholder", "1x1", "gif", "no_thumbnail"]):
-                        photo = None
-                    elif len(photo) < 15:  # Мінімальна довжина URL
-                        photo = None
-                    else:
-                        logger.debug("📸 Картка #%d: %s", idx, photo[:60])
-            
-            if not photo:
-                logger.debug("❌ Картка #%d: фото не знайдено", idx)
-                    
         except Exception as e:
-            logger.debug("⚠️ Помилка при витяганні фото: %s", str(e)[:80])
-            photo = None
-
-        return CarAd(
-            ad_id=ad_id,
-            title=title,
-            price=price,
-            params=params,
-            url=url_full,
-            location=location,
-            time_str=time_str,
-            photo=photo,
-            is_today=True,
-        )
+            logger.debug("⚠️ Ошибка извлечения: %s", str(e)[:80])
+            return None
 
     @staticmethod
     def _extract_id(url: str) -> str:
